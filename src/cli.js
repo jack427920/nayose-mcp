@@ -40,7 +40,7 @@ if (flags.includes('--json')) {
   for (const p of r.payments) {
     const mark = p.needs_check ? '要確認' : '';
     const diff = p.diff ? `（差 ${p.diff > 0 ? '+' : ''}${yen(p.diff)}）` : '';
-    console.log(`  ${w(p.name, 24)}${w(yen(p.amount), 10)}→ ${w(p.result, 28)}${w(p.invoice_ids.join(' + '), 20)}${w(mark, 7)}${diff}`);
+    console.log(`  ${w(p.name, 24)}${w(yen(p.amount), 10)}→ ${w(p.result, 28)}${w(p.invoice_ids.join(' + '), 20)}${w(mark, 7)}${diff}${p.rivals ? `（ほかの候補: ${p.rivals.slice(0, 3).join('、')}）` : ''}`);
   }
   console.log('\n未入金');
   for (const iv of r.invoices.filter((x) => x.status === '未入金')) console.log(`  ${w(iv.invoice_id, 10)}${w(iv.name, 24)}${yen(iv.amount)}`);

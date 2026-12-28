@@ -111,6 +111,7 @@ export function matchName(query, candidates, { limit = 5, threshold = 0 } = {}) 
   return { query_key: q.key, results: out, ...(hint ? { hint } : {}) };
 }
 
+const NOT_PAYMENT = '対象外（入金額なし）';
 const FEE_CANDIDATES = [110, 165, 220, 275, 330, 385, 440, 495, 550, 605, 660, 770, 880, 990];
 
 function combos(arr, k, start = 0, acc = [], out = []) {
@@ -119,25 +120,69 @@ function combos(arr, k, start = 0, acc = [], out = []) {
   return out;
 }
 
+/** 同じ取引先かどうかの判定に使う名前（法人格は落とさない。株式会社と有限会社は別の会社として扱う） */
+function customerOf(iv) { return normalizeDisplay(iv.name).replace(/\s/g, ''); }
+
+/**
+ * 当てた請求のほかに、同じくらい当てはまる別の会社（またはまとめ払いの別の組み合わせ）があれば、その候補名を返す。
+ * scoredAll は、すでに消し込んだ請求も含めた全請求の照合結果（先に片方が消えても、残りを確定しないため）。
+ */
+function rivalsOf(decision, scoredAll, amount, maxFee, otherCombos) {
+  const mine = decision.invoices.map(customerOf);
+  const chosen = Math.min(...decision.invoices.map((iv) => iv.score));
+  const isFee = decision.type.includes('手数料');
+  const fits = (iv) => {
+    const d = Number(iv.amount) - amount;
+    return d === 0 || (isFee && d > 0 && d <= maxFee);
+  };
+  const names = scoredAll.filter((iv) => {
+    if (mine.includes(customerOf(iv))) return false;
+    if (iv.score > chosen) return true; // 名前がもっと近い会社が別にある
+    // 名前が完全に一致しているときは、似ているだけの会社は候補にしない
+    return fits(iv) && (chosen === 1 ? iv.score === 1 : iv.score >= chosen - 0.05);
+  }).map((iv) => iv.name);
+  if (new Set(mine).size > 1) names.push('別の会社の請求を合算しています');
+  if (otherCombos) names.push('まとめ払いの別の組み合わせ');
+  return [...new Set(names)];
+}
+
 /**
  * 入金消込。payments: {id?, name, amount, date?}[] / invoices: {id, name, kana?, amount}[]
  * 名寄せ＋金額で突き合わせ、手数料差引・まとめ払い・金額ちがいを判定する。
  */
 export function reconcile(payments, invoices, { nameThreshold = 0.72, maxFee = 990 } = {}) {
-  const open = new Map((invoices || []).map((iv) => [String(iv.id), { ...iv, id: String(iv.id) }]));
+  // 請求番号は重複や空欄がありうるので、内部では行の位置（0始まり）で1件ずつ区別する
+  const all = (invoices || []).map((iv, i) => ({ ...iv, id: i })); // 候補の確認用（消し込んでも減らさない）
+  const open = new Map(all.map((iv) => [iv.id, iv]));
+  const idOf = (i) => String(invoices[i].id);
+  const idCount = new Map();
+  for (const iv of all) idCount.set(idOf(iv.id), (idCount.get(idOf(iv.id)) || 0) + 1);
   const invoiceStatus = new Map();
   const paymentResults = [];
 
-  for (const [pi, p] of (payments || []).entries()) {
+  // 1回目は、名前が近く金額もぴったりの入金だけを当てる。残りは2回目で当てる。
+  // （金額ちがいの入金が、あとの行にあるぴったりの入金より先に請求を取らないようにするため）
+  const list = [...(payments || []).entries()];
+  const queue = [...list.map((x) => [...x, true]), ...list.map((x) => [...x, false])];
+  for (const [pi, p, exactOnly] of queue) {
+    if (paymentResults[pi]) continue;
     const pid = p.id ?? `P${pi + 1}`;
     const amount = Number(p.amount);
+    if (!(amount > 0)) {
+      // 0円以下・空欄は出金などの行とみなす。数字として読めないものは、人が見る
+      const unreadable = Number.isNaN(amount);
+      paymentResults[pi] = { payment_id: pid, name: p.name, amount, result: unreadable ? '金額が読めない' : NOT_PAYMENT, invoice_ids: [], diff: null, needs_check: unreadable };
+      continue;
+    }
     const scored = matchName(p.name, [...open.values()], { limit: 50, threshold: nameThreshold }).results;
     // 同じ顧客（名前スコアが最上位±0.05）に属する未消込の請求
     const top = scored[0]?.score ?? 0;
-    const pool = scored.filter((r) => r.score >= top - 0.05).map((r) => ({ ...open.get(String(r.id)), score: r.score }));
+    const pool = scored.filter((r) => r.score >= top - 0.05).map((r) => ({ ...open.get(r.id), score: r.score }));
 
     let decision = null;
+    let otherCombos = false;
     const exact = pool.find((iv) => Number(iv.amount) === amount);
+    if (exactOnly && !(exact && exact.score >= 0.9)) continue;
     if (exact) decision = { type: '入金済', invoices: [exact], diff: 0 };
     if (!decision) {
       const fee = pool.map((iv) => ({ iv, d: Number(iv.amount) - amount }))
@@ -146,8 +191,15 @@ export function reconcile(payments, invoices, { nameThreshold = 0.72, maxFee = 9
     }
     if (!decision && pool.length >= 2) {
       for (const k of [2, 3]) {
-        const hit = combos(pool.slice(0, 8), k).find((cs) => cs.reduce((s, iv) => s + Number(iv.amount), 0) === amount);
-        if (hit) { decision = { type: `入金済（${k}件まとめ払い）`, invoices: hit, diff: 0 }; break; }
+        const hits = combos(pool.slice(0, 8), k).filter((cs) => cs.reduce((s, iv) => s + Number(iv.amount), 0) === amount);
+        const hit = hits[0];
+        if (hit) {
+          // 金額の内訳が違う組み合わせがほかにもあれば、どれを払ったのか決められない
+          const breakdown = (cs) => cs.map((iv) => Number(iv.amount)).sort((a, b) => a - b).join('+');
+          otherCombos = hits.some((cs) => breakdown(cs) !== breakdown(hit));
+          decision = { type: `入金済（${k}件まとめ払い）`, invoices: hit, diff: 0 };
+          break;
+        }
       }
     }
     if (!decision && pool.length) {
@@ -156,25 +208,31 @@ export function reconcile(payments, invoices, { nameThreshold = 0.72, maxFee = 9
     }
 
     if (decision) {
-      const needsCheck = decision.type.startsWith('金額ちがい') || decision.type.includes('手数料') || decision.invoices.some((iv) => iv.score < 0.9);
+      const scoredAll = matchName(p.name, all, { limit: all.length, threshold: nameThreshold }).results
+        .map((r) => ({ ...all[r.id], score: r.score }));
+      const rivals = rivalsOf(decision, scoredAll, amount, maxFee, otherCombos);
+      const needsCheck = rivals.length > 0 || decision.type.startsWith('金額ちがい') || decision.type.includes('手数料') || decision.invoices.some((iv) => iv.score < 0.9);
       for (const iv of decision.invoices) {
         open.delete(iv.id);
-        invoiceStatus.set(iv.id, { status: decision.type, payment_id: pid, name_score: iv.score });
+        invoiceStatus.set(iv.id, { status: decision.type, payment_id: pid, name_score: iv.score, needs_check: needsCheck });
       }
-      paymentResults.push({ payment_id: pid, name: p.name, amount, result: decision.type, invoice_ids: decision.invoices.map((iv) => iv.id), diff: decision.diff, needs_check: needsCheck });
+      const ids = decision.invoices.map((iv) => idOf(iv.id));
+      // 番号が重複しているときは、番号だけではどの行か分からないので、行の位置（1始まり）も返す
+      const rows = ids.some((id) => idCount.get(id) > 1) ? { invoice_rows: decision.invoices.map((iv) => iv.id + 1) } : {};
+      paymentResults[pi] = { payment_id: pid, name: p.name, amount, result: decision.type, invoice_ids: ids, ...rows, diff: decision.diff, needs_check: needsCheck, ...(rivals.length ? { rivals } : {}) };
     } else {
       const guess = matchName(p.name, invoices || [], { limit: 1 }).results[0];
-      paymentResults.push({ payment_id: pid, name: p.name, amount, result: '該当なし', invoice_ids: [], diff: null, needs_check: true, closest: guess ? { id: guess.id, name: guess.name, score: guess.score } : null });
+      paymentResults[pi] = { payment_id: pid, name: p.name, amount, result: '該当なし', invoice_ids: [], diff: null, needs_check: true, closest: guess ? { id: guess.id, name: guess.name, score: guess.score } : null };
     }
   }
 
-  const invoiceResults = (invoices || []).map((iv) => {
-    const st = invoiceStatus.get(String(iv.id));
-    return { invoice_id: String(iv.id), name: iv.name, amount: Number(iv.amount), status: st ? st.status : '未入金', payment_id: st?.payment_id ?? null };
+  const invoiceResults = (invoices || []).map((iv, i) => {
+    const st = invoiceStatus.get(i);
+    return { invoice_id: String(iv.id), name: iv.name, amount: Number(iv.amount), status: st ? st.status : '未入金', payment_id: st?.payment_id ?? null, needs_check: st?.needs_check ?? false };
   });
   const summary = {
     payments: paymentResults.length,
-    matched: paymentResults.filter((r) => r.result !== '該当なし').length,
+    matched: paymentResults.filter((r) => r.invoice_ids.length > 0).length,
     needs_check: paymentResults.filter((r) => r.needs_check).length,
     unpaid_invoices: invoiceResults.filter((r) => r.status === '未入金').length,
   };
