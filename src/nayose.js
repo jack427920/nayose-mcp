@@ -55,7 +55,11 @@ export function nameKey(input) {
   }
   for (const w of ENTITY_WORDS) {
     const W = w.toUpperCase();
-    if (s.includes(W)) { entity = entity || w; removed.push(w); s = s.split(W).join(' '); }
+    // INC や LTD は単語として独立しているときだけ外す（PRINCE の中の INC を消さない）
+    if (/^(INC|LTD|LLC|K\.K)/.test(W)) {
+      const re = new RegExp('(?<![A-Z0-9])' + W.replace(/\./g, '\\.') + '(?![A-Z0-9])', 'g');
+      if (re.test(s)) { entity = entity || w; removed.push(w); s = s.replace(re, ' '); }
+    } else if (s.includes(W)) { entity = entity || w; removed.push(w); s = s.split(W).join(' '); }
   }
   for (const h of HONORIFICS) {
     if (s.endsWith(h)) { removed.push(h); s = s.slice(0, -h.length); }
